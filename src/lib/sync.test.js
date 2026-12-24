@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
-import { autoMapSlots, makeBaserowKeyOf, collectActions, previewCommit, buildAllDiffs } from './sync'
+import { applyChoices, autoMapSlots, buildAllDiffs, choiceId, makeBaserowKeyOf, selectionTotals } from './sync'
+import { collectActions, previewCommit } from './commit'
 
 describe('autoMapSlots', () => {
   it('maps Contacts by name, falls back to primary for the key, and never auto-maps Full Name', () => {
@@ -84,16 +85,17 @@ describe('collectActions role-change pairing', () => {
   it('labels a same-unit create+delete as old → new and keeps them adjacent', () => {
     const diffs = {
       assignments: [
-        newAsg('jane@x.org', 'Pack 0084', 'Committee Chair'),
-        missingAsg('jane@x.org', 'Pack 0084', 'Scoutmaster'),
+        { ...newAsg('jane@x.org', 'Pack 0084', 'Committee Chair'), pairedWith: 'jane@x.org|pack 0084|scoutmaster' },
+        { ...missingAsg('jane@x.org', 'Pack 0084', 'Scoutmaster'), pairedWith: 'jane@x.org|pack 0084|committee chair' },
         newAsg('bob@x.org', 'Troop 0042', 'Den Leader'),
       ],
     }
     const actions = collectActions(planWith(false), diffs)
     const labels = actions.map((a) => `${a.type}:${a.label}`)
-    expect(labels[0]).toBe('create:Contact Assignments: Scoutmaster → Committee Chair · Pack 0084 (create new)')
-    expect(labels[1]).toBe('delete:Contact Assignments: Scoutmaster → Committee Chair · Pack 0084 (remove old)')
-    expect(labels[2]).toBe('create:Contact Assignments: create Den Leader · Troop 0042')
+    expect(labels[0]).toBe('create:jane@x.org: Scoutmaster → Committee Chair · Pack 0084 (add new role)')
+    expect(labels[1]).toBe('delete:jane@x.org: Scoutmaster → Committee Chair · Pack 0084 (remove old role)')
+    expect(actions[1].dependsOn).toBe(0)
+    expect(labels[2]).toBe('create:bob@x.org: add Den Leader · Troop 0042')
   })
 })
 
@@ -147,5 +149,58 @@ describe('previewCommit predictions', () => {
     expect(asgStatus).toEqual(['ok', 'ok', 'fail'])
     const failed = preview.find((p) => p.status === 'fail')
     expect(failed.notes[0]).toMatch(/contact "missing@x.org" not found/)
+  })
+})
+
+describe('selections', () => {
+  const plan = planWith(false)
+  const link = (v) => [{ value: v }]
+  const asg = (unit, pos) => ({ key: `a@x.org|${unit}|${pos}`, email: 'a@x.org', contactName: 'Ann Lee', unitName: unit, positionName: pos })
+  const row = (id, email, unit, pos) => ({ id, field_12: link(email), field_13: link(unit), field_14: link(pos) })
+  const diff = (rows) =>
+    buildAllDiffs({
+      entities: { contacts: [], units: [{ key: 'pack 1' }], positions: [], assignments: [asg('pack 1', 'chair')] },
+      plan,
+      baserowRowsByTable: { assignments: rows },
+    })
+  const before = diff([row(1, 'a@x.org', 'pack 1', 'leader'), row(2, 'b@x.org', 'pack 9', 'leader'), row(3, '', 'pack 1', 'leader')])
+
+  it('pairs a role change, leaves it unticked, and counts it once', () => {
+    const [fresh] = before.assignments
+    expect(fresh).toMatchObject({ category: 'new', include: false, pairedWith: 'a@x.org|pack 1|leader' })
+    expect(selectionTotals(applyChoices(before, {})).roles).toEqual([0, 1])
+    expect(collectActions(plan, applyChoices(before, {}))).toEqual([])
+  })
+
+  it('protects out-of-scope rows unless the roster is the full list, and never offers rows with no email', () => {
+    const everything = Object.fromEntries(before.assignments.map((r) => [choiceId('assignments', r), true]))
+    const marked = (opts) => applyChoices(before, everything, opts).assignments.filter((r) => r.markDelete).map((r) => r.baserowRow.id)
+    expect(marked({ fullExport: false })).toEqual([1])
+    expect(marked({ fullExport: true })).toEqual([1, 2])
+  })
+
+  it('keeps ticks across a refresh but drops one whose row changed category', () => {
+    const ticks = Object.fromEntries(before.assignments.map((r) => [choiceId('assignments', r), true]))
+    const after = diff([row(1, 'a@x.org', 'pack 1', 'leader'), row(8, 'a@x.org', 'pack 1', 'chair')]) // new role already added by someone
+    const actions = collectActions(plan, applyChoices(after, ticks))
+    expect(actions.map((a) => [a.type, a.row.baserowRow?.id])).toEqual([['delete', 1]])
+  })
+})
+
+describe('columns missing from the roster', () => {
+  it('does not propose blanking a field the CSV has no column for', () => {
+    const plan = {
+      tables: {
+        contacts: { enabled: true, tableId: '1', fields: [{ id: 1, name: 'Email', type: 'email' }, { id: 2, name: 'First Name', type: 'text' }], slots: { email: '1', firstName: '2' } },
+        units: off, positions: off, assignments: off,
+      },
+    }
+    const args = {
+      entities: { contacts: [{ key: 'a@x.org', email: 'a@x.org', firstName: '' }] },
+      plan,
+      baserowRowsByTable: { contacts: [{ id: 1, field_1: 'a@x.org', field_2: 'Ann' }] },
+    }
+    expect(buildAllDiffs({ ...args, roleByHeader: { Email: 'email' } }).contacts[0].category).toBe('unchanged')
+    expect(buildAllDiffs({ ...args, roleByHeader: { Email: 'email', First: 'firstName' } }).contacts[0].category).toBe('changed')
   })
 })

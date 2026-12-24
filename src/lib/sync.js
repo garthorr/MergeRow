@@ -1,19 +1,9 @@
-// Plan/diff/commit glue between the normalized roster entities and the 1–4
-// Baserow tables. Knows each table's slot schema, auto-maps slots to fields,
-// builds the per-table diffs, and runs the commit in dependency order:
-// Contacts / Units / Positions first, then Contact Assignments (whose links
-// resolve against the rows just written).
+// Plan/diff glue between the normalized roster entities and the 1–4 Baserow
+// tables: each table's slot schema, slot↔field auto-mapping, the per-table
+// diffs, and the user's selections layered on top. Writing lives in commit.js.
 
-import {
-  fieldKey,
-  isLinkRowField,
-  isMappableField,
-  createRow,
-  updateRow,
-  deleteRow,
-} from './baserow'
-import { buildTableDiff, coerceForWrite, norm } from './diff'
-import { resolveLinkRowValues } from './linkResolve'
+import { fieldKey, isLinkRowField, isMappableField } from './baserow'
+import { buildTableDiff, norm } from './diff'
 
 export const TABLE_ORDER = ['contacts', 'units', 'positions', 'assignments']
 
@@ -85,6 +75,26 @@ export function autoMapSlots(tableKey, fields) {
     }
   }
   return map
+}
+
+// Which roster column(s) feed each slot. A slot whose columns are absent from
+// the CSV is left out of the diff entirely: "this file doesn't say" must never
+// be read as "blank this field on every row".
+const SLOT_ROLES = {
+  contacts: { firstName: ['firstName'], lastName: ['lastName'], middleName: ['middleName'], fullName: ['firstName', 'lastName'] },
+  units: { charteredOrg: ['charteredOrg'], district: ['district'] },
+  positions: {},
+  assignments: { program: ['program'], dcl: ['directContactLeader'], regExpDate: ['regExpDate'] },
+}
+
+export function slotsInRoster(tableKey, slotMap, roleByHeader) {
+  const roles = new Set(Object.values(roleByHeader))
+  return Object.fromEntries(
+    Object.entries(slotMap).filter(([slot]) => {
+      const needs = SLOT_ROLES[tableKey][slot]
+      return !needs || needs.some((r) => roles.has(r))
+    }),
+  )
 }
 
 function slotValueForEntity(tableKey, slotKey, entity) {
@@ -178,7 +188,7 @@ export function makeBaserowKeyOf(tableKey, slotMap, { mergeByEmail = true } = {}
   return (row) => norm(fid ? row[fieldKey(fid)] : '')
 }
 
-function enabledTableKeys(plan) {
+export function enabledTableKeys(plan) {
   return TABLE_ORDER.filter((k) => {
     const t = plan.tables[k]
     return t && t.enabled && t.tableId
@@ -209,244 +219,139 @@ function missingInScope(tableKey, row, scope) {
   return true
 }
 
-export function buildAllDiffs({ entities, plan, baserowRowsByTable, mergeByEmail = true }) {
+// Display text for a diff row, whichever side (roster / Baserow) it came from.
+const linkText = (row, fid) => {
+  const v = fid && row ? row[fieldKey(fid)] : null
+  return Array.isArray(v) && v[0] ? v[0].value || '' : ''
+}
+
+export function assignmentDisplay(table, row) {
+  if (row.item) {
+    const { unitName, positionName } = row.item.entity
+    return { unit: unitName || '(district)', position: positionName }
+  }
+  return {
+    unit: linkText(row.baserowRow, table.slots.unit) || '(district)',
+    position: linkText(row.baserowRow, table.slots.position),
+  }
+}
+
+export function rowTitle(tableKey, table, row) {
+  if (tableKey === 'assignments') {
+    const d = assignmentDisplay(table, row)
+    return `${d.position} · ${d.unit}`
+  }
+  if (row.item) return row.item.label
+  const cell = (slot) => String((table.slots[slot] && row.baserowRow[fieldKey(table.slots[slot])]) || '').trim()
+  if (tableKey === 'contacts') return `${cell('firstName')} ${cell('lastName')}`.trim() || cell('email') || row.key
+  return cell('name') || row.key || '(blank name)'
+}
+
+// email -> display name, preferring the roster's spelling.
+export function personNames(plan, diffs) {
+  const names = new Map()
+  for (const row of diffs.assignments || []) {
+    const name = row.item?.entity.contactName
+    if (name) names.set(row.key.split('|')[0], name)
+  }
+  for (const row of diffs.contacts || []) {
+    const email = row.key.split('|')[0]
+    if (!names.has(email)) names.set(email, rowTitle('contacts', plan.tables.contacts, row))
+  }
+  return names
+}
+
+// A role change is delete(old) + create(new) for one person in one unit. Link
+// the two rows so they read — and are ticked — as a single decision. Because
+// accepting it deletes a row, neither half is selected until the user says so.
+function pairRoleChanges(table, rows) {
+  const groups = new Map()
+  for (const row of rows) {
+    if (row.category !== 'new' && row.category !== 'missing') continue
+    const [email, unit] = row.key.split('|')
+    if (!email) continue
+    const g = `${email}|${unit}`
+    if (!groups.has(g)) groups.set(g, { new: [], missing: [] })
+    groups.get(g)[row.category].push(row)
+  }
+  const byPosition = (a, b) =>
+    assignmentDisplay(table, a).position.localeCompare(assignmentDisplay(table, b).position)
+  for (const g of groups.values()) {
+    g.new.sort(byPosition)
+    g.missing.sort(byPosition)
+    for (let i = 0; i < Math.min(g.new.length, g.missing.length); i += 1) {
+      g.new[i].pairedWith = g.missing[i].key
+      g.missing[i].pairedWith = g.new[i].key
+      g.new[i].include = false
+    }
+  }
+}
+
+export function buildAllDiffs({ entities, plan, baserowRowsByTable, mergeByEmail = true, roleByHeader }) {
   const diffs = {}
   const scope = rosterScope(entities)
   for (const tableKey of enabledTableKeys(plan)) {
     const t = plan.tables[tableKey]
-    const items = buildItems(tableKey, entities[tableKey] || [], t.slots)
+    const slots = roleByHeader ? slotsInRoster(tableKey, t.slots, roleByHeader) : t.slots
     const rows = buildTableDiff({
-      items,
+      items: buildItems(tableKey, entities[tableKey] || [], slots),
       baserowRows: baserowRowsByTable[tableKey] || [],
       baserowKeyOf: makeBaserowKeyOf(tableKey, t.slots, { mergeByEmail }),
-      compareFieldIds: compareFieldIds(tableKey, t.slots),
+      compareFieldIds: compareFieldIds(tableKey, slots),
       fields: t.fields,
     })
     for (const row of rows) {
       if (row.category === 'missing') row.inScope = missingInScope(tableKey, row, scope)
     }
+    if (tableKey === 'assignments') pairRoleChanges(t, rows)
     diffs[tableKey] = rows
   }
   return diffs
 }
 
-function buildWritePayload(item, fields) {
-  const fieldsById = new Map(fields.map((f) => [String(f.id), f]))
-  const payload = {}
-  for (const [fid, val] of Object.entries(item.values)) {
-    const field = fieldsById.get(String(fid))
-    if (!field) continue
-    if (isLinkRowField(field)) {
-      payload[fid] = val
-      continue
-    }
-    const coerced = coerceForWrite(field, val)
-    // `undefined` => leave the field untouched (e.g. a select value that
-    // matches no option), so PATCH never blanks it.
-    if (coerced !== undefined) payload[fid] = coerced
-  }
-  return payload
-}
+// ---- Selections -------------------------------------------------------------
+// The user's ticks are kept apart from the diff, keyed by table + category +
+// row key, so they survive a refresh. If a row changes category (say, someone
+// already added it in Baserow) the old tick simply no longer applies.
 
-// position / unit for an assignment diff row, whichever side it came from.
-function makeAssignmentDisplay(t) {
-  const s = t.slots
-  const lv = (row, fid) => {
-    const a = fid && row.baserowRow ? row.baserowRow[fieldKey(fid)] : null
-    return Array.isArray(a) && a[0] ? a[0].value || '' : ''
-  }
-  return (row) =>
-    row.item
-      ? { unit: row.item.entity.unitName || '(district)', position: row.item.entity.positionName }
-      : { unit: lv(row, s.unit) || '(district)', position: lv(row, s.position) }
-}
+export const choiceId = (tableKey, row) => `${tableKey}|${row.category}|${row.key}`
 
-// Builds the assignment actions, pairing a create with a delete in the same
-// person+unit so a role change reads as one story ("Scoutmaster → Committee
-// Chair") across the two operations it really is. Paired actions are kept
-// adjacent; each still executes and reports its own status.
-function assignmentActions(t, rows) {
-  const disp = makeAssignmentDisplay(t)
-  const base = (row) => ({ tableKey: 'assignments', tableId: t.tableId, fields: t.fields, row })
-  const L = TABLE_LABELS.assignments
-
-  const creates = rows.filter((r) => r.category === 'new' && r.include)
-  const updates = rows.filter((r) => r.category === 'changed' && r.include)
-  const deletes = rows.filter((r) => r.category === 'missing' && r.markDelete)
-
-  const groupKey = (row) => row.key.split('|').slice(0, 2).join('|') // email | unit
-  const delsByGroup = new Map()
-  for (const d of deletes) {
-    const g = groupKey(d)
-    if (!delsByGroup.has(g)) delsByGroup.set(g, [])
-    delsByGroup.get(g).push(d)
-  }
-  const pairedDeleteFor = new Map()
-  const pairedDeletes = new Set()
-  for (const c of creates) {
-    const bucket = delsByGroup.get(groupKey(c))
-    if (bucket && bucket.length) {
-      const d = bucket.shift()
-      pairedDeleteFor.set(c, d)
-      pairedDeletes.add(d)
-    }
-  }
-
-  const out = []
-  for (const c of creates) {
-    const d = pairedDeleteFor.get(c)
-    if (d) {
-      const dc = disp(c)
-      const story = `${disp(d).position} → ${dc.position} · ${dc.unit}`
-      out.push({ ...base(c), type: 'create', payload: buildWritePayload(c.item, t.fields), label: `${L}: ${story} (create new)` })
-      out.push({ ...base(d), type: 'delete', payload: null, label: `${L}: ${story} (remove old)` })
-    } else {
-      const dc = disp(c)
-      out.push({ ...base(c), type: 'create', payload: buildWritePayload(c.item, t.fields), label: `${L}: create ${dc.position} · ${dc.unit}` })
-    }
-  }
-  for (const u of updates) {
-    const du = disp(u)
-    out.push({ ...base(u), type: 'update', payload: buildWritePayload(u.item, t.fields), label: `${L}: update ${du.position} · ${du.unit}` })
-  }
-  for (const d of deletes) {
-    if (pairedDeletes.has(d)) continue
-    const dd = disp(d)
-    out.push({ ...base(d), type: 'delete', payload: null, label: `${L}: remove ${dd.position} · ${dd.unit}` })
+export function applyChoices(diffs, choices, { fullExport = false } = {}) {
+  const out = {}
+  for (const [tableKey, rows] of Object.entries(diffs)) {
+    out[tableKey] = rows.map((row) => {
+      const choice = choices[choiceId(tableKey, row)]
+      if (row.category === 'missing') {
+        // A Baserow row with no email/name can't be looked up in the roster,
+        // so its absence proves nothing — never offer it for deletion.
+        const hasKey = row.key.split('|')[0] !== ''
+        const deletable = hasKey && (fullExport || row.inScope !== false)
+        return { ...row, deletable, markDelete: deletable && choice === true }
+      }
+      if (row.category === 'unchanged' || choice === undefined) return row
+      return { ...row, include: choice }
+    })
   }
   return out
 }
 
-// Flattens the selected diff rows into an ordered action list (creates/updates
-// for new/changed rows the user kept, deletes for missing rows checked for
-// deletion). Order follows TABLE_ORDER so dependencies are satisfied.
-export function collectActions(plan, diffs) {
-  const actions = []
-  for (const tableKey of enabledTableKeys(plan)) {
-    const t = plan.tables[tableKey]
-    const rows = diffs[tableKey] || []
-    if (tableKey === 'assignments') {
-      actions.push(...assignmentActions(t, rows))
-      continue
-    }
+// Which of the three bulk groups a row belongs to (null: nothing to decide).
+export function rowGroup(row) {
+  if (row.pairedWith) return 'roles'
+  if (row.category === 'missing') return row.deletable ? 'removals' : null
+  return row.category === 'unchanged' ? null : 'edits'
+}
+
+// Selected / total per group; a role change counts once.
+export function selectionTotals(diffs) {
+  const totals = { edits: [0, 0], roles: [0, 0], removals: [0, 0] }
+  for (const rows of Object.values(diffs)) {
     for (const row of rows) {
-      const base = { tableKey, tableId: t.tableId, fields: t.fields, row }
-      if (row.category === 'new' && row.include) {
-        actions.push({ ...base, type: 'create', payload: buildWritePayload(row.item, t.fields), label: `${TABLE_LABELS[tableKey]}: create ${row.item.label}` })
-      } else if (row.category === 'changed' && row.include) {
-        actions.push({ ...base, type: 'update', payload: buildWritePayload(row.item, t.fields), label: `${TABLE_LABELS[tableKey]}: update ${row.item.label}` })
-      } else if (row.category === 'missing' && row.markDelete) {
-        actions.push({ ...base, type: 'delete', payload: null, label: `${TABLE_LABELS[tableKey]}: delete ${row.key}` })
-      }
+      const group = rowGroup(row)
+      if (!group || (group === 'roles' && row.category === 'missing')) continue
+      totals[group][1] += 1
+      if (row.include || row.markDelete) totals[group][0] += 1
     }
   }
-  return actions
-}
-
-// Executes the actions in order. Assignment link names are resolved to row IDs
-// just before that table's writes — after Contacts/Units/Positions have been
-// committed — so links can bind to freshly created rows. The Contact link does
-// not auto-create (an unmatched contact is a typo): only that row fails.
-export async function commitAll(token, plan, diffs, onProgress) {
-  const actions = collectActions(plan, diffs)
-  let i = 0
-  while (i < actions.length) {
-    const tableKey = actions[i].tableKey
-    let j = i
-    while (j < actions.length && actions[j].tableKey === tableKey) j += 1
-    const slice = actions.slice(i, j)
-
-    if (tableKey === 'assignments') {
-      const t = plan.tables.assignments
-      const ac = {}
-      if (t.slots.unit) ac[t.slots.unit] = t.autoCreate?.unit !== false
-      if (t.slots.position) ac[t.slots.position] = t.autoCreate?.position !== false
-      if (t.slots.contact) ac[t.slots.contact] = t.autoCreate?.contact === true
-      const shaped = slice.map((a) => ({
-        ...a,
-        row: { fieldValues: a.payload ? { ...a.payload } : {}, key: a.row.key, baserowRow: a.row.baserowRow },
-      }))
-      const resolved = await resolveLinkRowValues(token, t.fields, shaped, ac)
-      resolved.forEach((r, k) => {
-        slice[k].payload = r.row.fieldValues
-        slice[k].resolveError = r.resolveError
-      })
-    }
-
-    for (let k = 0; k < slice.length; k += 1) {
-      const action = slice[k]
-      const idx = i + k
-      if (onProgress) onProgress(idx, 'running')
-      try {
-        if (action.resolveError) throw new Error(action.resolveError)
-        if (action.type === 'create') {
-          const created = await createRow(token, action.tableId, action.payload)
-          if (onProgress) onProgress(idx, 'success', null, { id: created?.id })
-        } else if (action.type === 'update') {
-          await updateRow(token, action.tableId, action.row.baserowRow.id, action.payload)
-          if (onProgress) onProgress(idx, 'success', null, { id: action.row.baserowRow.id })
-        } else if (action.type === 'delete') {
-          await deleteRow(token, action.tableId, action.row.baserowRow.id)
-          if (onProgress) onProgress(idx, 'success', null, { id: action.row.baserowRow.id })
-        }
-      } catch (err) {
-        if (onProgress) onProgress(idx, 'error', err.message)
-      }
-    }
-    i = j
-  }
-}
-
-// Predicts each action's outcome WITHOUT writing, using only the diffs: which
-// linked rows already exist (have a Baserow row) or will be created this run
-// (new + included). Lets the Commit step offer a dry run and flag assignment
-// rows whose Contact/Unit/Position link won't resolve before anything is sent.
-function linkNameSets(plan, diffs) {
-  const collect = (tableKey, keyFn) => {
-    const set = new Set()
-    let present = false
-    if (plan.tables[tableKey]?.enabled && diffs[tableKey]) {
-      present = true
-      for (const row of diffs[tableKey]) {
-        if (row.baserowRow) set.add(keyFn(row))
-        else if (row.category === 'new' && row.include) set.add(keyFn(row))
-      }
-    }
-    return { set, present }
-  }
-  return {
-    contacts: collect('contacts', (r) => r.key.split('|')[0]),
-    units: collect('units', (r) => r.key),
-    positions: collect('positions', (r) => r.key),
-  }
-}
-
-export function previewCommit(plan, diffs) {
-  const actions = collectActions(plan, diffs)
-  const sets = linkNameSets(plan, diffs)
-  const ac = plan.tables.assignments?.autoCreate || {}
-
-  return actions.map((action) => {
-    if (action.tableKey !== 'assignments' || action.type === 'delete') {
-      return { action, status: 'ok', notes: [] }
-    }
-    const e = action.row.item.entity
-    const notes = []
-    let status = 'ok'
-    const check = (name, kind, autoOn, label) => {
-      const key = norm(name)
-      if (!key) return
-      const { set, present } = sets[kind]
-      if (!present || set.has(key)) return // resolves against existing/just-created, or table not synced
-      if (autoOn) notes.push(`${label} "${name}" will be auto-created`)
-      else {
-        notes.push(`${label} "${name}" not found — row will fail`)
-        status = 'fail'
-      }
-    }
-    check(e.email, 'contacts', ac.contact === true, 'contact')
-    check(e.unitName, 'units', ac.unit !== false, 'unit')
-    check(e.positionName, 'positions', ac.position !== false, 'position')
-    return { action, status, notes }
-  })
+  return totals
 }

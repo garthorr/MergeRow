@@ -7,9 +7,10 @@ repeated across many rows) and reconciles it into a related set of
 browser — Nginx just serves the static build and proxies API calls to Baserow
 so there are no CORS issues.
 
-It's a full-export sync: every entity is categorized as **New / Changed /
-Unchanged / Missing**, and you commit creates, updates and deletes from one
-review screen.
+Every entity is categorized as **New / Changed / Unchanged / Missing**, and you
+commit creates, updates and deletes from one review screen. A roster is treated
+as a partial export unless you say it's the full list, so rows it doesn't cover
+can't be deleted by accident.
 
 ## The data model
 
@@ -28,39 +29,37 @@ you choose which of them to sync on any given run:
 
 ## How it works
 
-A 4-step wizard:
+A 4-step wizard. With a saved profile it's usually two: token and roster in,
+then straight to the review.
 
-1. **Connect** — enter a Baserow API token, then **Load tables** to pick each
-   role's table by name (or type Table IDs directly); uncheck any to skip.
-   MergeRow fetches each table's field schema and detects its primary field
-   (the Contact link resolves against Contacts' primary field — ideally Email).
-   Table choices and mappings can be saved as a named **profile** (in
-   `localStorage`) for the next run — the token is never part of it.
-2. **Map** — upload the roster CSV (parsed client-side with PapaParse). Its
-   columns are auto-assigned to roles (Email, Unit, Position, …), and each
-   table's fields are auto-mapped from those roles. Per-link **"Auto-create
-   missing rows"** toggles default on for Units/Positions (catalogs grow) and
-   off for the Contact link (an unmatched contact is a typo, not a new person).
-3. **Review** — every enabled table is diffed independently against Baserow by
-   its own key, and the results are shown **contact-centrically**: per person,
-   their contact-level change and their assignment/role changes side by side,
-   so "moved from Den Leader to Cubmaster" reads as one story even though it's a
-   delete + create underneath. Data-quality issues are surfaced as warnings
-   (e.g. the same email on two different names) without breaking the run.
-   Missing rows need an explicit per-row delete check, with bulk select/clear,
-   category/text **filters**, an optional **same-email merge** toggle, and a
-   **Refresh** button to re-pull Baserow. Because a roster is often a partial
-   export, **"Limit deletions to roster scope"** (on by default) protects any
-   Missing row for a unit/contact/position the roster never mentions — only
-   genuine removals within covered units stay deletable.
-4. **Commit** — one action, ordered by the tool: Contacts, Units and Positions
-   first, then Contact Assignments, whose Contact/Unit/Position links are
-   resolved (case/whitespace-insensitively) against the rows that were just
-   written. A **dry run** predicts every action's outcome — including
-   assignment rows whose Contact link won't resolve — without writing, and a
-   preflight banner flags those before you commit. Watch per-action progress as
-   MergeRow calls the Baserow API, then **download a CSV report** of every
-   create/update/delete with its status, error, and resulting row ID.
+1. **Connect** — enter a Baserow API token, drop in the roster CSV (parsed
+   client-side with PapaParse), and choose each role's table: **Load tables** to
+   pick by name, or type Table IDs. Untick any to skip. Save the setup as a named
+   **profile** (in `localStorage`): tables, mappings, auto-create toggles and
+   roster options, never the token. The last profile used is loaded next time.
+2. **Map** — roster columns are auto-assigned to roles (Email, Unit, Position,
+   …) and each table's fields are auto-mapped. Skipped when a profile and the CSV
+   still fit; otherwise it opens with a list of what changed (a renamed column, a
+   deleted field, a link to a different table). Per-link **auto-create** toggles
+   default on for Units/Positions and off for Contacts, where an unmatched value
+   is more likely a typo than a new person.
+3. **Review** — results are shown per person. Adds and updates start ticked.
+   Anything that deletes a row starts unticked, including **role changes**
+   ("Den Leader → Cubmaster"): one tick adds the new role and removes the old
+   one, and "keep old role too" adds without removing. Bulk All/None buttons act
+   on the rows the filters show. **Refresh** re-reads Baserow and keeps your ticks.
+   - **This roster is the full list** (off by default): when off, only
+     assignments in units the roster covers can be removed, and everything else
+     is protected and hidden. When on, anything missing from the roster can be
+     removed. Baserow rows with no email are never offered for removal.
+   - A field whose column isn't in the CSV is left alone, not blanked.
+4. **Commit** — creates and updates run first in dependency order (Contacts,
+   Units, Positions, then Contact Assignments, whose links bind to the rows just
+   written), then deletes in reverse. The old half of a role change is deleted
+   only if the new role was saved. A **dry run** predicts each outcome without
+   writing. An **undo file** (CSV of every value about to be changed or deleted)
+   downloads first by default; it's a reference for restoring by hand. Afterwards
+   you can **retry only what failed**, download a report, or start the next sync.
 
 The API token is kept in React component state only — it is never written
 to `localStorage`, cookies, or any backend.
@@ -71,16 +70,21 @@ to `localStorage`, cookies, or any backend.
   Units / Positions / Assignments and collects data-quality warnings.
 - `src/lib/diff.js` — the generic, per-table New/Changed/Unchanged/Missing
   engine plus value coercion (booleans, `M/D/YYYY` → ISO dates).
-- `src/lib/sync.js` — slot↔field mapping, multi-table diffing, and the
-  dependency-ordered commit.
-- `src/lib/baserow.js` / `src/lib/linkResolve.js` — the Baserow REST wrapper
-  (field-key/CRUD/paging) and the client-side link resolver.
+- `src/lib/mapping.js` — table suggestions, schema reads, merging saved
+  mappings with auto-detected ones, and the list of mapping problems.
+- `src/lib/sync.js` — table slots, the per-table diffs, role-change pairing, and
+  the user's selections (kept separate from the diff so they survive a refresh).
+- `src/lib/commit.js` — the action list, dry run, batched commit with retry, and
+  the undo/report exports.
+- `src/lib/baserow.js` / `src/lib/linkResolve.js` — the Baserow REST client
+  (paging, batching, rate-limit retries) and the client-side link resolver.
+- `src/App.jsx` — shared state. The diff is always derived from the current CSV,
+  mapping, options and Baserow rows.
 
 ## Tests
 
-The tricky pure logic (normalize / diff / sync) is covered by a
-[Vitest](https://vitest.dev) suite — synthesized-key matching, merge on/off,
-date/boolean coercion, role-change pairing, and the commit preview:
+A [Vitest](https://vitest.dev) suite covers the logic, including commits against
+an in-memory Baserow with refused batches, lost connections and retries:
 
 ```bash
 npm test        # run once
@@ -168,11 +172,15 @@ then open http://localhost:8080.
 - Row reads/writes use Baserow field **IDs** (sent as `field_<id>`), not
   field names, so renaming a field in Baserow won't break the mapping you
   set up in Step 2.
-- Fetching existing rows pages through `GET /api/database/rows/table/{id}/`
-  (default page size 100) until there is no `next` page.
-- Updates are sent as `PATCH` requests that only include the fields you've
-  mapped — any field you don't map (and Baserow's own row metadata) is left
-  completely untouched.
+- Rows are read 200 per page (falling back to 100 if the server caps it), with
+  pages in parallel and at most six requests in flight. A `429` is waited out.
+- Writes use the batch endpoints (`/batch/`, `/batch-delete/`), up to 200 rows
+  each. Baserow applies a batch all-or-nothing, so a refused one is split in half
+  until the bad row is isolated and the rest are saved.
+- If a create gets no answer, it may still have been saved. Retrying checks
+  Baserow for the row before sending it again.
+- Updates only include the fields shown as changed in the review; everything else
+  on the row is left untouched.
 - Field values are coerced to the shape Baserow expects for each field type:
   booleans (`YES`/`NO`↔`true`/`false`), dates (`M/D/YYYY`→ISO), and
   single/multiple-**select** fields, where the option's **id** is written (the
@@ -181,41 +189,15 @@ then open http://localhost:8080.
 
 ## Relationships (link-to-table fields)
 
-Step 2's field dropdown excludes computed/read-only fields (formula,
-lookup, count, rollup, created/last-modified) — you can never map a CSV
-column onto one. `link_row` (relationship) fields, however, *can* be
-mapped: a column whose text matches the linked table's primary field (e.g.
-a Unit or Position name) can be used to set that relationship directly from
-the import. Step 1 resolves which table and field each link points to (via
-Baserow's `link_row_table_id` and that table's primary field), so Step 2's
-dropdown labels these as e.g. **"Position (link to Positions — matches
-Name)"** rather than a bare field name. Comma-separate multiple values in
-one cell to link a row to several rows in the other table.
+A Contact Assignment links to one Contact, Unit and Position. Links are part of
+an assignment's identity, so they're written only when a row is created, never
+on an update. An assignment linked to several Units in Baserow is matched by the
+first one, and keeps them all when another field changes.
 
-A few things to know about mapping a link field:
+Names are matched to the linked table's primary field, ignoring case and
+surrounding spaces, just before assignments are written. A name with no match is
+created as a new row if auto-create is on for that link; otherwise only the
+assignments that use it fail, with the reason shown in the commit list.
 
-- Baserow's own API matches by exact text against the linked table's
-  primary field and does **not** create a new row if the text doesn't
-  match anything — the write just fails. MergeRow resolves link fields
-  itself before committing instead (see Step 4 above), so by default an
-  unmatched name gets created as a new row rather than failing the write.
-- Each mapped link field has its own "Auto-create missing rows" checkbox
-  in Step 2, on by default. Turn it off for a field where an unmatched
-  reference is more likely a typo or formatting mismatch than a real new
-  entry (e.g. a Contact link, where a phantom row is costlier than for a
-  small Unit/Position catalog) — with it off, an unmatched value fails
-  only the row(s) that reference it, surfaced as a per-row error in Step 4,
-  rather than creating a near-duplicate.
-- Link fields can't be used as the match key (Step 2's "unique identifier"
-  dropdown), since a relationship is a set of linked rows, not a single
-  scalar value.
-- The Diff step (Step 3) compares link fields by the set of linked names,
-  ignoring order, so re-importing the same relationships in a different
-  order doesn't show up as a spurious change.
-
-For any field — link or otherwise — that you leave unmapped, the
-relationship-preservation guarantee still holds: an `update` is a `PATCH`
-containing only the fields you mapped, and Baserow leaves every other field
-on the row exactly as it was. So if a Contact row is linked to a Position
-and you don't map that link field, the contact↔position link is never part
-of the request and stays intact.
+Computed fields (formula, lookup, count, rollup, created/last-modified) can't be
+mapped.

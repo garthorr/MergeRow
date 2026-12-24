@@ -1,11 +1,14 @@
 // Saved sync profiles — the non-secret config that's tedious to re-enter for a
 // recurring sync: which tables map to which roles, the column→role and
-// slot→field mappings, and the auto-create toggles. The API token is NEVER
+// slot→field mappings, the auto-create toggles and the roster options. The API token is NEVER
 // persisted; it stays in component state and must be re-entered each session.
 
 import { TABLE_ORDER } from './sync'
 
 const KEY = 'mergerow.profiles'
+const LAST_KEY = 'mergerow.lastProfile'
+
+export const DEFAULT_SETTINGS = { mergeByEmail: true, fullExport: false }
 
 function readAll() {
   try {
@@ -28,7 +31,7 @@ export function listProfileNames() {
 }
 
 // Snapshot the current plan + role mapping into a token-free profile.
-export function snapshotProfile(plan, roleByHeader) {
+export function snapshotProfile(plan, roleByHeader, settings) {
   const tables = {}
   for (const k of TABLE_ORDER) {
     const t = plan.tables[k]
@@ -39,12 +42,12 @@ export function snapshotProfile(plan, roleByHeader) {
       autoCreate: t.autoCreate || {},
     }
   }
-  return { tables, roleByHeader: roleByHeader || {} }
+  return { tables, roleByHeader: roleByHeader || {}, settings: { ...DEFAULT_SETTINGS, ...settings } }
 }
 
-export function saveProfile(name, plan, roleByHeader) {
+export function saveProfile(name, plan, roleByHeader, settings) {
   const all = readAll()
-  all[name] = snapshotProfile(plan, roleByHeader)
+  all[name] = snapshotProfile(plan, roleByHeader, settings)
   writeAll(all)
 }
 
@@ -56,4 +59,22 @@ export function deleteProfile(name) {
   const all = readAll()
   delete all[name]
   writeAll(all)
+}
+
+// Remembered so the next visit starts from the profile used last.
+export function lastProfileName() {
+  try {
+    const name = localStorage.getItem(LAST_KEY) || ''
+    return listProfileNames().includes(name) ? name : ''
+  } catch {
+    return ''
+  }
+}
+
+export function rememberProfile(name) {
+  try {
+    localStorage.setItem(LAST_KEY, name)
+  } catch {
+    /* non-fatal */
+  }
 }

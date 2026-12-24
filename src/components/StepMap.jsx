@@ -1,41 +1,11 @@
-import { useState } from 'react'
-import Papa from 'papaparse'
 import { isLinkRowField, isMappableField } from '../lib/baserow'
-import { autoDetectRoles, ROSTER_ROLES, ROLE_LABELS } from '../lib/normalize'
+import { ROSTER_ROLES, ROLE_LABELS } from '../lib/normalize'
 import { TABLE_ORDER, TABLE_LABELS, TABLE_SLOTS } from '../lib/sync'
+import ProfileSave from './ProfileSave'
+import RosterFile from './RosterFile'
 
-export default function StepMap({
-  plan,
-  updateTable,
-  csvHeaders,
-  csvRows,
-  roleByHeader,
-  onCsv,
-  setRoleByHeader,
-}) {
-  const [error, setError] = useState('')
-  const [fileName, setFileName] = useState('')
-
-  const handleFile = (e) => {
-    const file = e.target.files?.[0]
-    if (!file) return
-    setError('')
-    setFileName(file.name)
-    Papa.parse(file, {
-      header: true,
-      skipEmptyLines: true,
-      complete: (results) => {
-        const headers = results.meta.fields || []
-        if (headers.length === 0) {
-          setError('No columns detected in this CSV.')
-          return
-        }
-        onCsv({ headers, rows: results.data, roles: autoDetectRoles(headers) })
-      },
-      error: (err) => setError(err.message),
-    })
-  }
-
+export default function StepMap({ plan, updateTable, csv, onCsv, roleByHeader, setRoleByHeader, issues, profile }) {
+  const csvHeaders = csv.headers
   const setRole = (header, role) => setRoleByHeader({ ...roleByHeader, [header]: role })
 
   const setSlot = (tableKey, slotKey, fieldId) =>
@@ -57,19 +27,30 @@ export default function StepMap({
 
   return (
     <div className="space-y-8">
-      <div>
-        <label className="block text-sm font-medium text-gray-700 mb-1">Roster CSV</label>
-        <input
-          type="file"
-          accept=".csv,text/csv"
-          onChange={handleFile}
-          className="block w-full text-sm text-gray-700 border border-gray-300 rounded-md cursor-pointer file:mr-4 file:py-2 file:px-4 file:rounded-md file:border-0 file:bg-blue-50 file:text-blue-700 file:text-sm file:font-medium hover:file:bg-blue-100"
-        />
-        {fileName && <p className="mt-1 text-xs text-gray-500">Loaded {fileName} — {csvRows.length} rows</p>}
-        {error && (
-          <div className="mt-2 rounded-md bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">{error}</div>
-        )}
-      </div>
+      <RosterFile csv={csv} onCsv={onCsv} />
+
+      {issues.length > 0 && (
+        <div className="rounded-md border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <p className="font-semibold">Check these before reviewing</p>
+          <ul className="mt-1 list-disc space-y-0.5 pl-5">
+            {issues.map((issue) => (
+              <li key={issue.text}>
+                {issue.text}
+                {issue.blocking && <span className="font-semibold"> (needs fixing)</span>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {csvHeaders.length > 0 && (
+        <div className="flex flex-wrap items-center gap-3 rounded-md border border-gray-200 px-3 py-2">
+          <ProfileSave {...profile} />
+          <span className="text-xs text-gray-500">
+            Save this setup to skip this step next time. The token is never saved.
+          </span>
+        </div>
+      )}
 
       {csvHeaders.length > 0 && (
         <>
@@ -119,6 +100,9 @@ export default function StepMap({
                 <div key={tableKey} className="rounded-md border border-gray-200">
                   <div className="bg-gray-50 px-4 py-2 text-xs font-semibold uppercase text-gray-500">
                     {TABLE_LABELS[tableKey]}
+                    <span className="ml-2 font-normal normal-case">
+                      {table.fields.length} fields · primary: {table.primaryFieldName || '—'}
+                    </span>
                   </div>
                   <table className="w-full text-sm">
                     <tbody className="divide-y divide-gray-100">

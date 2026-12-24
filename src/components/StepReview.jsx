@@ -1,37 +1,28 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { fetchAllRows, fieldKey } from '../lib/baserow'
-import { normalizeRoster } from '../lib/normalize'
-import { buildAllDiffs, TABLE_ORDER, makeBaserowKeyOf } from '../lib/sync'
+import { useDeferredValue, useMemo, useRef, useState } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { findDuplicateBaserowKeys } from '../lib/diff'
+import { assignmentDisplay, choiceId, makeBaserowKeyOf, personNames, rowGroup, rowTitle } from '../lib/sync'
+import RosterOptions from './RosterOptions'
 
-const CAT_BADGE = {
-  new: 'bg-emerald-100 text-emerald-700',
-  changed: 'bg-amber-100 text-amber-700',
-  unchanged: 'bg-gray-100 text-gray-500',
-  missing: 'bg-red-100 text-red-700',
+const CATS = {
+  roles: { label: 'Role change', style: 'bg-blue-100 text-blue-700' },
+  new: { label: 'New', style: 'bg-emerald-100 text-emerald-700' },
+  changed: { label: 'Changed', style: 'bg-amber-100 text-amber-700' },
+  missing: { label: 'Missing', style: 'bg-red-100 text-red-700' },
+  unchanged: { label: 'Unchanged', style: 'bg-gray-100 text-gray-500' },
 }
-const CAT_LABEL = { new: 'New', changed: 'Changed', unchanged: 'Unchanged', missing: 'Missing' }
-const CATS = ['new', 'changed', 'missing', 'unchanged']
+const catOf = (row) => (row.pairedWith ? 'roles' : row.category)
 
-function Badge({ category }) {
-  return (
-    <span className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${CAT_BADGE[category]}`}>
-      {CAT_LABEL[category]}
-    </span>
-  )
-}
-
-function fieldName(table, fid) {
-  const f = table.fields.find((x) => String(x.id) === String(fid))
-  return f ? f.name : fid
-}
+const Badge = ({ cat }) => (
+  <span className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold ${CATS[cat].style}`}>{CATS[cat].label}</span>
+)
 
 function ChangeList({ table, changes }) {
   return (
     <ul className="mt-0.5 space-y-0.5">
       {Object.entries(changes).map(([fid, { oldValue, newValue }]) => (
         <li key={fid} className="text-xs">
-          <span className="font-medium">{fieldName(table, fid)}:</span>{' '}
+          <span className="font-medium">{table.fields.find((f) => String(f.id) === fid)?.name || fid}:</span>{' '}
           <span className="text-red-600 line-through">{oldValue || '∅'}</span> →{' '}
           <span className="text-emerald-700">{newValue || '∅'}</span>
         </li>
@@ -40,591 +31,388 @@ function ChangeList({ table, changes }) {
   )
 }
 
-export default function StepReview({ token, plan, csvRows, roleByHeader, diffs, setDiffs }) {
-  const [loading, setLoading] = useState(!diffs)
-  const [refreshing, setRefreshing] = useState(false)
-  const [error, setError] = useState('')
-  const [dupAssignmentKeys, setDupAssignmentKeys] = useState([])
-  const [refreshedAt, setRefreshedAt] = useState(null)
-
-  // Filters + bulk: which categories to show, a free-text query, and whether
-  // same-email rows are merged into one contact. Unchanged is hidden by default.
-  const [showCats, setShowCats] = useState({ new: true, changed: true, missing: true, unchanged: false })
-  const [query, setQuery] = useState('')
-  const [mergeByEmail, setMergeByEmail] = useState(true)
-  // Partial-export safety: only treat Missing rows the roster actually covers as
-  // deletion candidates. On by default — this roster is a district subset.
-  const [scopeDeletes, setScopeDeletes] = useState(true)
-
-  // Cache the fetched Baserow rows so toggling Merge re-diffs without refetching.
-  const baserowRef = useRef(null)
-
-  const entities = useMemo(
-    () => normalizeRoster(csvRows, roleByHeader, { mergeByEmail }),
-    [csvRows, roleByHeader, mergeByEmail],
-  )
-  const activeKeys = TABLE_ORDER.filter(
-    (k) => plan.tables[k].enabled && plan.tables[k].tableId && plan.tables[k].connected,
-  )
-
-  const fetchRows = async () => {
-    const out = {}
-    await Promise.all(
-      activeKeys.map(async (k) => {
-        out[k] = await fetchAllRows(token, plan.tables[k].tableId)
-      }),
-    )
-    return out
-  }
-  const buildFromRows = (rows) => {
-    baserowRef.current = rows
-    if (rows.assignments && plan.tables.assignments.slots) {
-      setDupAssignmentKeys(
-        findDuplicateBaserowKeys(
-          rows.assignments,
-          makeBaserowKeyOf('assignments', plan.tables.assignments.slots),
-        ),
-      )
-    }
-    setDiffs(buildAllDiffs({ entities, plan, baserowRowsByTable: rows, mergeByEmail }))
-    setRefreshedAt(new Date())
-  }
-
-  // Re-pull the latest Baserow rows and rebuild the diff — picks up changes made
-  // in Baserow since the page loaded. Resets row selections, since the diff
-  // itself may change.
-  const refresh = async () => {
-    setRefreshing(true)
-    setError('')
-    try {
-      buildFromRows(await fetchRows())
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setRefreshing(false)
-    }
-  }
-
-  useEffect(() => {
-    if (diffs) return
-    let cancelled = false
-    async function run() {
-      setLoading(true)
-      setError('')
-      try {
-        const rows = await fetchRows()
-        if (cancelled) return
-        buildFromRows(rows)
-      } catch (err) {
-        if (!cancelled) setError(err.message)
-      } finally {
-        if (!cancelled) setLoading(false)
-      }
-    }
-    run()
-    return () => {
-      cancelled = true
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
-  // Re-diff from cached rows when Merge is toggled (entities is already fresh).
-  useEffect(() => {
-    if (!baserowRef.current) return
-    setDiffs(buildAllDiffs({ entities, plan, baserowRowsByTable: baserowRef.current, mergeByEmail }))
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mergeByEmail])
-
-  // Turning scope limiting on clears any deletion marks now out of scope.
-  useEffect(() => {
-    if (!scopeDeletes) return
-    setDiffs((prev) => {
-      if (!prev) return prev
-      let changed = false
-      const next = {}
-      for (const tk of Object.keys(prev)) {
-        next[tk] = prev[tk].map((r) => {
-          if (r.category === 'missing' && r.inScope === false && r.markDelete) {
-            changed = true
-            return { ...r, markDelete: false }
-          }
-          return r
-        })
-      }
-      return changed ? next : prev
-    })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scopeDeletes])
-
-  const toggleInclude = (tableKey, index) =>
-    setDiffs((prev) => ({
-      ...prev,
-      [tableKey]: prev[tableKey].map((r, i) => (i === index ? { ...r, include: !r.include } : r)),
-    }))
-  const toggleDelete = (tableKey, index) =>
-    setDiffs((prev) => ({
-      ...prev,
-      [tableKey]: prev[tableKey].map((r, i) => (i === index ? { ...r, markDelete: !r.markDelete } : r)),
-    }))
-
-  if (loading) return <p className="text-sm text-gray-500">Fetching existing rows and diffing…</p>
-  if (error)
-    return <div className="rounded-md bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">{error}</div>
-  if (!diffs) return null
-
-  const q = query.trim().toLowerCase()
-  const catActive = (c) => showCats[c]
-
-  const assignTable = plan.tables.assignments
-  const assignmentDisplay = (row) => {
-    if (row.item) return { unit: row.item.entity.unitName || '(district)', position: row.item.entity.positionName }
-    const s = assignTable.slots
-    const lv = (fid) => {
-      const a = fid && row.baserowRow ? row.baserowRow[fieldKey(fid)] : null
-      return Array.isArray(a) && a[0] ? a[0].value || '' : ''
-    }
-    return { unit: lv(s.unit) || '(district)', position: lv(s.position) }
-  }
-  const assignmentText = (row) => {
-    const d = assignmentDisplay(row)
-    const name = row.item?.entity?.contactName || ''
-    return `${d.position} ${d.unit} ${name}`.toLowerCase()
-  }
-
-  // ---- Contact-centric grouping (keyed by email; a person may have >1 contact
-  // row when merging is off) -------------------------------------------------
-  const contactRows = (diffs.contacts || []).map((row, index) => ({ row, index }))
-  const assignmentRows = (diffs.assignments || []).map((row, index) => ({ row, index }))
-
-  const people = new Map()
-  const personFor = (email) => {
-    if (!people.has(email)) people.set(email, { email, name: '', contacts: [], assignments: [] })
-    return people.get(email)
-  }
-  for (const entry of contactRows) {
-    const email = entry.row.key.split('|')[0]
-    const p = personFor(email)
-    p.contacts.push(entry)
-    if (!p.name && entry.row.item?.label) p.name = entry.row.item.label
-  }
-  for (const entry of assignmentRows) {
-    const email = entry.row.key.split('|')[0]
-    const p = personFor(email)
-    if (!p.name && entry.row.item?.entity?.contactName) p.name = entry.row.item.entity.contactName
-    p.assignments.push(entry)
-  }
-  const peopleList = [...people.values()].sort((a, b) => (a.name || a.email).localeCompare(b.name || b.email))
-
-  // A role change is delete(old) + create(new) in the same unit; pair them so
-  // it reads as "Scoutmaster → Committee Chair".
-  const buildAssignmentView = (assignments) => {
-    const byUnit = new Map()
-    for (const entry of assignments) {
-      const uk = entry.row.key.split('|')[1]
-      if (!byUnit.has(uk)) byUnit.set(uk, [])
-      byUnit.get(uk).push(entry)
-    }
-    const out = []
-    const byPos = (a, b) => assignmentDisplay(a.row).position.localeCompare(assignmentDisplay(b.row).position)
-    for (const entries of byUnit.values()) {
-      const news = entries.filter((e) => e.row.category === 'new').sort(byPos)
-      const missings = entries.filter((e) => e.row.category === 'missing').sort(byPos)
-      const others = entries.filter((e) => e.row.category === 'changed' || e.row.category === 'unchanged')
-      const paired = Math.min(news.length, missings.length)
-      for (let i = 0; i < paired; i += 1) {
-        out.push({
-          kind: 'pair',
-          oldEntry: missings[i],
-          newEntry: news[i],
-          oldPos: assignmentDisplay(missings[i].row).position,
-          newPos: assignmentDisplay(news[i].row).position,
-          unit: assignmentDisplay(news[i].row).unit,
-        })
-      }
-      for (let i = paired; i < news.length; i += 1) out.push({ kind: 'single', entry: news[i] })
-      for (let i = paired; i < missings.length; i += 1) out.push({ kind: 'single', entry: missings[i] })
-      for (const entry of others) out.push({ kind: 'single', entry })
-    }
-    return out
-  }
-
-  // Person passes the text query if their name/email or any of their
-  // assignments/contacts match; category chips then filter individual rows.
-  const personMatches = (p) =>
-    !q ||
-    (p.name || '').toLowerCase().includes(q) ||
-    p.email.includes(q) ||
-    p.assignments.some((e) => assignmentText(e.row).includes(q)) ||
-    p.contacts.some((c) => (c.row.item?.label || c.row.key || '').toLowerCase().includes(q))
-
-  const viewVisible = (v) =>
-    v.kind === 'pair' ? catActive('new') || catActive('missing') : catActive(v.entry.row.category)
-
-  const shownPeople = peopleList
-    .map((p) => ({
-      ...p,
-      visibleContacts: p.contacts.filter((c) => catActive(c.row.category)),
-      viewItems: buildAssignmentView(p.assignments).filter(viewVisible),
-    }))
-    .filter((p) => personMatches(p) && (p.visibleContacts.length > 0 || p.viewItems.length > 0))
-
-  const visibleEmails = new Set(shownPeople.map((p) => p.email))
-
-  const labelText = (row) => (row.item?.label || row.key || '').toLowerCase()
-  // Whether a row is currently shown (passes category + text filters).
-  const shown = (tableKey, row) => {
-    if (!catActive(row.category)) return false
-    if (tableKey === 'contacts' || tableKey === 'assignments') {
-      return visibleEmails.has(row.key.split('|')[0])
-    }
-    return !q || labelText(row).includes(q)
-  }
-  // Whether a Missing row may be deleted: out-of-roster-scope rows are protected
-  // when scope limiting is on.
-  const deletable = (row) => !scopeDeletes || row.inScope !== false
-
-  const outOfScopeCount = scopeDeletes
-    ? Object.values(diffs).reduce(
-        (n, rows) => n + rows.filter((r) => r.category === 'missing' && r.inScope === false).length,
-        0,
-      )
-    : 0
-
-  // Bulk toggles, scoped to the rows currently shown (filters compose).
-  const bulkInclude = (value) =>
-    setDiffs((prev) => {
-      const next = { ...prev }
-      for (const tk of Object.keys(prev)) {
-        next[tk] = prev[tk].map((row) =>
-          (row.category === 'new' || row.category === 'changed') && shown(tk, row)
-            ? { ...row, include: value }
-            : row,
-        )
-      }
-      return next
-    })
-  const bulkDelete = (value) =>
-    setDiffs((prev) => {
-      const next = { ...prev }
-      for (const tk of Object.keys(prev)) {
-        next[tk] = prev[tk].map((row) =>
-          row.category === 'missing' && shown(tk, row) && deletable(row)
-            ? { ...row, markDelete: value }
-            : row,
-        )
-      }
-      return next
-    })
-
-  // Reused for every Missing row's delete control / out-of-scope tag.
-  const missingControl = (tableKey, index, row) =>
-    deletable(row) ? (
-      <label className="flex shrink-0 items-center gap-1.5 text-xs text-red-700">
-        <input type="checkbox" checked={row.markDelete} onChange={() => toggleDelete(tableKey, index)} />
-        Delete
-      </label>
-    ) : (
-      <span
-        className="shrink-0 text-[11px] text-gray-400"
-        title="This unit/contact/position isn't in the roster — protected from deletion by scope limiting"
-      >
-        out of scope
-      </span>
-    )
-
-  const conflictEmails = new Set(
-    entities.warnings.filter((w) => w.type === 'email-name-conflict').map((w) => w.email.toLowerCase()),
-  )
-
-  // ---- Catalog (Units / Positions) -----------------------------------------
-  const catalogSection = (tableKey, title) => {
-    if (!diffs[tableKey]) return null
-    const table = plan.tables[tableKey]
-    const rows = diffs[tableKey]
-      .map((row, index) => ({ row, index }))
-      .filter((e) => catActive(e.row.category) && (!q || labelText(e.row).includes(q)))
-    const missingCount = rows.filter((e) => e.row.category === 'missing').length
-    return (
-      <section className="space-y-2">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-gray-700">
-            {title} <span className="text-xs font-normal text-gray-400">({rows.length})</span>
-          </h3>
-          {missingCount > 0 && (
-            <span className="text-xs text-red-700">{missingCount} missing shown</span>
-          )}
+// One diff row with its single control. `title` may be a role-change story.
+function Row({ tableKey, table, row, title, choose, children }) {
+  const removing = row.category === 'missing'
+  return (
+    <li className="flex items-start justify-between gap-3 py-0.5 text-sm">
+      <div className="flex min-w-0 items-start gap-2">
+        <Badge cat={catOf(row)} />
+        <div className={row.category === 'unchanged' || (removing && !row.deletable) ? 'text-gray-400' : 'text-gray-700'}>
+          {title || rowTitle(tableKey, table, row)}
+          {row.category === 'changed' && <ChangeList table={table} changes={row.changes} />}
         </div>
-        {rows.length === 0 ? (
-          <p className="text-xs text-gray-400">No rows match the current filters.</p>
-        ) : (
-          <ul className="divide-y divide-gray-100 rounded-md border border-gray-200">
-            {rows.map(({ row, index }) => (
-              <li key={index} className="flex items-start justify-between gap-3 px-3 py-2">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <Badge category={row.category} />
-                    <span className="text-sm text-gray-800">{row.item ? row.item.label : row.key}</span>
-                  </div>
-                  {row.category === 'changed' && <ChangeList table={table} changes={row.changes} />}
-                </div>
-                {row.category === 'missing' ? (
-                  missingControl(tableKey, index, row)
-                ) : row.category !== 'unchanged' ? (
-                  <input type="checkbox" className="mt-1" checked={row.include} onChange={() => toggleInclude(tableKey, index)} />
-                ) : null}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-    )
-  }
-
-  const contactBlock = (c, showName) => (
-    <div className="mt-1 flex items-start justify-between gap-3 rounded bg-gray-50 px-2 py-1">
-      <div>
-        <Badge category={c.row.category} />{' '}
-        <span className="text-xs text-gray-600">{showName ? c.row.item?.label || 'contact' : 'contact'}</span>
-        {c.row.category === 'changed' && <ChangeList table={plan.tables.contacts} changes={c.row.changes} />}
       </div>
-      {c.row.category === 'missing' ? (
-        missingControl('contacts', c.index, c.row)
-      ) : c.row.category !== 'unchanged' ? (
-        <input type="checkbox" className="mt-0.5" checked={c.row.include} onChange={() => toggleInclude('contacts', c.index)} />
-      ) : null}
+      {children ||
+        (removing && !row.deletable ? (
+          <span className="shrink-0 text-[11px] text-gray-400">protected</span>
+        ) : row.category === 'unchanged' ? null : (
+          <label className={`flex shrink-0 items-center gap-1.5 text-xs ${removing ? 'text-red-700' : 'text-gray-600'}`}>
+            {removing ? 'Remove' : row.category === 'new' ? 'Add' : 'Update'}
+            <input
+              type="checkbox"
+              checked={removing ? row.markDelete : row.include}
+              onChange={(e) => choose([[choiceId(tableKey, row), e.target.checked]])}
+            />
+          </label>
+        ))}
+    </li>
+  )
+}
+
+function RoleChange({ table, row, old, choose }) {
+  const to = assignmentDisplay(table, row)
+  const set = (add, remove) => choose([[choiceId('assignments', row), add], [choiceId('assignments', old), remove]])
+  return (
+    <Row
+      row={row}
+      title={
+        <>
+          <span className="text-red-600 line-through">{assignmentDisplay(table, old).position}</span>{' '}
+          <span className="text-gray-400">→</span> <span className="font-medium text-emerald-700">{to.position}</span>
+          <span className="text-gray-500"> · {to.unit}</span>
+        </>
+      }
+    >
+      <div className="flex shrink-0 items-center gap-3 text-xs text-gray-600">
+        {row.include && (
+          <label className="flex items-center gap-1.5">
+            keep old role too
+            <input type="checkbox" checked={!old.markDelete} onChange={(e) => set(true, !e.target.checked)} />
+          </label>
+        )}
+        <label className="flex items-center gap-1.5 font-medium text-blue-700">
+          Change role
+          <input type="checkbox" checked={row.include} onChange={(e) => set(e.target.checked, e.target.checked)} />
+        </label>
+      </div>
+    </Row>
+  )
+}
+
+function PersonCard({ person, plan, choose, conflictLabel }) {
+  const { contacts, assignments } = plan.tables
+  return (
+    <div className="rounded-md border border-gray-200 p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-semibold text-gray-900">{person.name || person.email || '(no email)'}</span>
+        {person.name && <span className="text-xs text-gray-500">{person.email}</span>}
+        {conflictLabel && (
+          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-700">{conflictLabel}</span>
+        )}
+      </div>
+      <ul className="mt-1">
+        {person.contacts.map((row) => (
+          <Row
+            key={row.key + row.category}
+            tableKey="contacts"
+            table={contacts}
+            row={row}
+            title={person.contacts.length > 1 ? `Contact: ${rowTitle('contacts', contacts, row)}` : 'Contact'}
+            choose={choose}
+          />
+        ))}
+        {person.assignments.map(({ row, old }) =>
+          old ? (
+            <RoleChange key={row.key} table={assignments} row={row} old={old} choose={choose} />
+          ) : (
+            <Row key={row.key + row.category} tableKey="assignments" table={assignments} row={row} choose={choose} />
+          ),
+        )}
+      </ul>
     </div>
   )
+}
+
+function People({ people, ...card }) {
+  const scroller = useRef(null)
+  const { conflicts, conflictLabel, ...rest } = card
+  const virtual = useVirtualizer({
+    count: people.length,
+    getScrollElement: () => scroller.current,
+    getItemKey: (i) => people[i].email,
+    estimateSize: () => 84,
+    overscan: 6,
+  })
+  return (
+    <div ref={scroller} className="max-h-[70vh] overflow-auto pr-1" data-testid="people">
+      <div className="relative w-full" style={{ height: virtual.getTotalSize() }}>
+        {virtual.getVirtualItems().map((v) => (
+          <div
+            key={v.key}
+            data-index={v.index}
+            ref={virtual.measureElement}
+            className="absolute left-0 top-0 w-full pb-2"
+            style={{ transform: `translateY(${v.start}px)` }}
+          >
+            <PersonCard {...rest} person={people[v.index]} conflictLabel={conflicts.has(people[v.index].email) && conflictLabel} />
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function Warnings({ warnings, duplicateKeys, merged }) {
+  const lines = warnings.map((w) => {
+    if (w.type === 'email-name-conflict') {
+      return `${w.email} is used by ${w.names.join(' / ')}. ${
+        merged
+          ? 'They are merged into one contact.'
+          : 'They are kept as separate contacts, but their assignments still link by email and may attach to either.'
+      }`
+    }
+    if (w.type === 'duplicate-assignments') {
+      return `${w.count} roster row${w.count === 1 ? ' repeats' : 's repeat'} the same person, unit and position, and ${w.count === 1 ? 'was' : 'were'} combined.`
+    }
+    return `${w.count} row${w.count === 1 ? '' : 's'} skipped for a blank email (${w.sample.join(', ')}${w.count > w.sample.length ? ', …' : ''}).`
+  })
+  if (duplicateKeys) {
+    lines.push(`Baserow already holds ${duplicateKeys} duplicate assignment${duplicateKeys === 1 ? '' : 's'}. Only one row of each is compared.`)
+  }
+  if (!lines.length) return null
+  return (
+    <details className="rounded-md border border-amber-300 bg-amber-50 px-4 py-2 text-sm text-amber-900">
+      <summary className="cursor-pointer font-semibold">
+        {lines.length} thing{lines.length === 1 ? '' : 's'} to know about this data
+      </summary>
+      <ul className="mt-1 list-disc space-y-0.5 pl-5">
+        {lines.map((line) => (
+          <li key={line}>{line}</li>
+        ))}
+      </ul>
+    </details>
+  )
+}
+
+const BULK = [
+  ['edits', 'Adds & updates'],
+  ['roles', 'Role changes'],
+  ['removals', 'Removals'],
+]
+
+export default function StepReview({
+  plan,
+  diffs,
+  totals,
+  warnings,
+  unitCount,
+  baserow,
+  reading,
+  readError,
+  onRefresh,
+  settings,
+  setSettings,
+  choose,
+}) {
+  const [show, setShow] = useState({ roles: true, new: true, changed: true, missing: true, unchanged: false })
+  const [showProtected, setShowProtected] = useState(false)
+  const [query, setQuery] = useState('')
+  const q = useDeferredValue(query).trim().toLowerCase()
+
+  // Everything on screen, derived in one pass: rows that pass the chips and
+  // the protected filter, grouped by person, then matched against the text.
+  const view = useMemo(() => {
+    if (!diffs) return null
+    const names = personNames(plan, diffs)
+    const visible = (row) => show[catOf(row)] && (showProtected || row.category !== 'missing' || row.deletable)
+    const everyone = new Map()
+    const personFor = (row) => {
+      const email = row.key.split('|')[0]
+      if (!everyone.has(email)) everyone.set(email, { email, name: names.get(email) || '', contacts: [], assignments: [] })
+      return everyone.get(email)
+    }
+    for (const row of diffs.contacts || []) {
+      const p = personFor(row)
+      if (visible(row)) p.contacts.push(row)
+    }
+    const old = new Map((diffs.assignments || []).filter((r) => r.pairedWith && r.category === 'missing').map((r) => [r.key, r]))
+    for (const row of diffs.assignments || []) {
+      const p = personFor(row)
+      if (!visible(row) || old.has(row.key)) continue // the old half shows with its replacement
+      p.assignments.push({ row, old: row.pairedWith && old.get(row.pairedWith) })
+    }
+    const text = (p) =>
+      [p.name, p.email, ...p.assignments.flatMap((a) => [a.row, a.old].filter(Boolean).map((r) => rowTitle('assignments', plan.tables.assignments, r)))]
+        .join('\n')
+        .toLowerCase()
+    const people = [...everyone.values()]
+      .filter((p) => (p.contacts.length || p.assignments.length) && (!q || text(p).includes(q)))
+      .sort((a, b) => (a.name || a.email).localeCompare(b.name || b.email))
+    const catalog = Object.fromEntries(
+      ['units', 'positions'].map((k) => [
+        k,
+        (diffs[k] || []).filter((r) => visible(r) && (!q || rowTitle(k, plan.tables[k], r).toLowerCase().includes(q))),
+      ]),
+    )
+    const hidden = Object.values(diffs).reduce((n, rows) => n + rows.filter((r) => r.category === 'missing' && !r.deletable).length, 0)
+    return { people, peopleTotal: everyone.size, catalog, hidden }
+  }, [diffs, plan, show, showProtected, q])
+
+  const duplicateKeys = useMemo(() => {
+    const rows = baserow?.rows.assignments
+    return rows ? findDuplicateBaserowKeys(rows, makeBaserowKeyOf('assignments', plan.tables.assignments.slots)).length : 0
+  }, [baserow, plan])
+
+  const conflicts = useMemo(
+    () => new Set(warnings.filter((w) => w.type === 'email-name-conflict').map((w) => w.email.toLowerCase())),
+    [warnings],
+  )
+
+  if (!diffs) {
+    return readError ? (
+      <div className="space-y-3 rounded-md bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
+        <p>{readError}</p>
+        <button onClick={onRefresh} disabled={reading} className="rounded-md border border-red-300 px-3 py-1.5 font-medium hover:bg-red-100">
+          {reading ? 'Reading…' : 'Try again'}
+        </button>
+      </div>
+    ) : (
+      <p className="text-sm text-gray-500">Reading Baserow and comparing…</p>
+    )
+  }
+
+  // Bulk buttons act on what the filters currently show.
+  const bulk = (group, value) => {
+    const entries = []
+    const add = (tableKey, row) => rowGroup(row) === group && entries.push([choiceId(tableKey, row), value])
+    for (const p of view.people) {
+      p.contacts.forEach((r) => add('contacts', r))
+      for (const { row, old } of p.assignments) {
+        add('assignments', row)
+        if (old) add('assignments', old)
+      }
+    }
+    for (const [k, rows] of Object.entries(view.catalog)) rows.forEach((r) => add(k, r))
+    choose(entries)
+  }
+
+  const undecided = totals.roles[1] - totals.roles[0]
+  const filtered = Boolean(q) || Object.entries(show).some(([c, on]) => !on && c !== 'unchanged')
 
   return (
-    <div className="space-y-6">
-      {/* Warnings */}
-      {entities.warnings.length > 0 && (
-        <div className="space-y-2">
-          {entities.warnings.map((w, i) => (
-            <div key={i} className="rounded-md bg-amber-50 border border-amber-300 px-4 py-2 text-sm text-amber-800">
-              {w.type === 'email-name-conflict' && (
-                <>
-                  <span className="font-semibold">Same email, different names:</span> {w.email} appears as{' '}
-                  {w.names.join(' / ')}.{' '}
-                  {mergeByEmail
-                    ? 'Merged into one contact (keyed on email) — uncheck "Merge contacts sharing an email" to keep them separate.'
-                    : 'Kept as separate contacts (keyed on email + name). The assignment Contact link still resolves by email, so it may bind to either.'}
-                </>
-              )}
-              {w.type === 'duplicate-assignments' && (
-                <>
-                  <span className="font-semibold">{w.count}</span> roster row{w.count === 1 ? '' : 's'} collapsed —
-                  identical Email · Unit · Position triples map to one assignment.
-                </>
-              )}
-              {w.type === 'blank-email' && (
-                <>
-                  <span className="font-semibold">{w.count}</span> row{w.count === 1 ? '' : 's'} skipped for a blank
-                  email ({w.sample.join(', ')}
-                  {w.count > w.sample.length ? ', …' : ''}).
-                </>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-      {dupAssignmentKeys.length > 0 && (
-        <div className="rounded-md bg-amber-50 border border-amber-300 px-4 py-2 text-sm text-amber-800">
-          <span className="font-semibold">Warning:</span> {dupAssignmentKeys.length} duplicate assignment key
-          {dupAssignmentKeys.length === 1 ? '' : 's'} already in Baserow — diffs for those collapse to one row.
-        </div>
-      )}
+    <div className="space-y-5">
+      <Warnings warnings={warnings} duplicateKeys={duplicateKeys} merged={settings.mergeByEmail} />
 
-      {/* Toolbar: merge toggle, filters, bulk */}
-      <div className="space-y-3 rounded-md border border-gray-200 p-3">
+      <div className="space-y-1">
+        <RosterOptions settings={settings} setSettings={setSettings} />
+        <p className="text-xs text-gray-500">
+          {settings.fullExport
+            ? 'Anything in Baserow that is missing from this roster can be removed. Nothing is ticked for you.'
+            : `Only assignments in the ${unitCount} unit${unitCount === 1 ? '' : 's'} this roster covers can be removed.`}
+        </p>
+      </div>
+
+      <div className="sticky top-0 z-10 -mx-6 space-y-2 border-y border-gray-200 bg-white px-6 py-3 shadow-sm">
         <div className="flex flex-wrap items-center gap-3">
-          <label className="flex items-center gap-1.5 text-sm text-gray-700">
-            <input type="checkbox" checked={mergeByEmail} onChange={(e) => setMergeByEmail(e.target.checked)} />
-            Merge contacts sharing an email
-          </label>
           <input
+            type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            aria-label="Filter the review"
             placeholder="Filter by name, email, unit or position…"
             className="min-w-[14rem] flex-1 rounded-md border border-gray-300 px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
+          <span className="text-xs text-gray-500">{baserow && `Read at ${baserow.at.toLocaleTimeString()}`}</span>
           <button
-            onClick={refresh}
-            disabled={refreshing}
-            title="Re-pull the latest rows from Baserow and rebuild the diff"
+            onClick={onRefresh}
+            disabled={reading}
+            title="Re-read Baserow. Your ticks are kept."
             className="shrink-0 rounded-md border border-gray-300 px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
           >
-            {refreshing ? 'Refreshing…' : '↻ Refresh'}
+            {reading ? 'Refreshing…' : '↻ Refresh'}
           </button>
         </div>
-        {refreshedAt && (
-          <p className="text-[11px] text-gray-400">Baserow data as of {refreshedAt.toLocaleTimeString()}.</p>
-        )}
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="text-gray-500">Show:</span>
-          {CATS.map((c) => (
+          {Object.entries(CATS).map(([c, { label, style }]) => (
             <button
               key={c}
-              onClick={() => setShowCats((s) => ({ ...s, [c]: !s[c] }))}
+              aria-pressed={show[c]}
+              onClick={() => setShow((s) => ({ ...s, [c]: !s[c] }))}
               className={`rounded-full border px-2.5 py-0.5 font-medium ${
-                showCats[c] ? `${CAT_BADGE[c]} border-transparent` : 'border-gray-200 bg-white text-gray-400'
+                show[c] ? `${style} border-transparent` : 'border-gray-200 bg-white text-gray-400'
               }`}
             >
-              {CAT_LABEL[c]}
+              {label}
             </button>
           ))}
         </div>
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="text-gray-500">Bulk (shown rows):</span>
-          <button onClick={() => bulkInclude(true)} className="rounded border border-emerald-300 px-2 py-0.5 text-emerald-700 hover:bg-emerald-50">
-            Select all creates/updates
-          </button>
-          <button onClick={() => bulkInclude(false)} className="rounded border border-gray-300 px-2 py-0.5 text-gray-600 hover:bg-gray-100">
-            Deselect all
-          </button>
-          <button onClick={() => bulkDelete(true)} className="rounded border border-red-300 px-2 py-0.5 text-red-700 hover:bg-red-50">
-            Mark all missing for deletion
-          </button>
-          <button onClick={() => bulkDelete(false)} className="rounded border border-gray-300 px-2 py-0.5 text-gray-600 hover:bg-gray-100">
-            Clear deletions
-          </button>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 border-t border-gray-100 pt-2 text-xs">
-          <label className="flex items-center gap-1.5 text-gray-700">
-            <input type="checkbox" checked={scopeDeletes} onChange={(e) => setScopeDeletes(e.target.checked)} />
-            Limit deletions to roster scope
-          </label>
-          <span className="text-gray-400">
-            scope = {entities.units.length} unit{entities.units.length === 1 ? '' : 's'}
-            {scopeDeletes && outOfScopeCount > 0
-              ? ` · ${outOfScopeCount} missing row${outOfScopeCount === 1 ? '' : 's'} protected (out of scope)`
-              : ''}
-          </span>
-        </div>
-      </div>
-
-      {/* Summary */}
-      <div className="flex flex-wrap gap-2 text-xs">
-        {activeKeys.map((k) => {
-          const counts = (diffs[k] || []).reduce((acc, r) => {
-            acc[r.category] = (acc[r.category] || 0) + 1
-            return acc
-          }, {})
-          return (
-            <span key={k} className="rounded-md border border-gray-200 px-2 py-1 text-gray-600">
-              <span className="font-semibold text-gray-800">{plan.tables[k].name}</span> · {counts.new || 0} new ·{' '}
-              {counts.changed || 0} changed · {counts.missing || 0} missing
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-gray-600">
+          {BULK.map(([group, label]) => (
+            <span key={group} className="flex items-center gap-1.5">
+              <span>
+                {label}: <span className="font-semibold text-gray-900">{totals[group][0]}</span> of {totals[group][1]}
+              </span>
+              {[['All', true], ['None', false]].map(([text, value]) => (
+                <button
+                  key={text}
+                  disabled={!totals[group][1]}
+                  aria-label={`${label}: select ${text.toLowerCase()}`}
+                  onClick={() => bulk(group, value)}
+                  className="rounded border border-gray-300 px-1.5 py-0.5 hover:bg-gray-100 disabled:opacity-40"
+                >
+                  {text}
+                </button>
+              ))}
             </span>
-          )
-        })}
+          ))}
+          {filtered && <span className="text-gray-500">Buttons affect only the rows shown.</span>}
+        </div>
+        {readError && <p className="text-xs text-red-700">Refresh failed, so these are the earlier rows. {readError}</p>}
       </div>
 
-      {/* People */}
-      <section className="space-y-2">
-        <h3 className="text-sm font-semibold text-gray-700">
-          People <span className="text-xs font-normal text-gray-400">({shownPeople.length} of {peopleList.length})</span>
-        </h3>
-        <div className="max-h-[32rem] space-y-2 overflow-auto pr-1">
-          {shownPeople.map((p) => {
-            const hasNew = p.viewItems.some((v) => v.kind === 'pair' || v.entry?.row.category === 'new')
-            const hasMissing = p.viewItems.some(
-              (v) => v.kind === 'pair' || v.entry?.row.category === 'missing',
-            )
-            return (
-              <div key={p.email} className="rounded-md border border-gray-200 p-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-semibold text-gray-900">{p.name || p.email}</span>
-                    <span className="text-xs text-gray-400">{p.email}</span>
-                    {conflictEmails.has(p.email) && (
-                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-700">
-                        {mergeByEmail ? 'merged' : 'shared email'}
-                      </span>
-                    )}
-                  </div>
-                  {hasNew && hasMissing && (
-                    <span className="text-[11px] text-gray-400">role change (delete + create)</span>
-                  )}
-                </div>
+      {undecided > 0 && (
+        <p className="rounded-md border border-blue-200 bg-blue-50 px-4 py-2 text-sm text-blue-800">
+          {undecided} role change{undecided === 1 ? '' : 's'} not ticked. Nothing happens to {undecided === 1 ? 'it' : 'them'} until
+          you tick “Change role”, because that removes the old role.
+        </p>
+      )}
 
-                {p.visibleContacts.map((c) => (
-                  <div key={c.index}>{contactBlock(c, p.contacts.length > 1)}</div>
-                ))}
+      {view.hidden > 0 && (
+        <p className="text-xs text-gray-500">
+          {view.hidden} Baserow row{view.hidden === 1 ? '' : 's'} not covered by this roster{' '}
+          {view.hidden === 1 ? 'is' : 'are'} protected from removal{showProtected ? '' : ' and hidden'}.{' '}
+          <button onClick={() => setShowProtected((v) => !v)} className="font-medium text-blue-700 underline">
+            {showProtected ? 'Hide' : 'Show'}
+          </button>
+        </p>
+      )}
 
-                {p.viewItems.length > 0 && (
-                  <ul className="mt-1 space-y-0.5">
-                    {p.viewItems.map((view, i) => {
-                      if (view.kind === 'pair') {
-                        return (
-                          <li key={i} className="flex items-start justify-between gap-3 text-sm">
-                            <div className="flex items-start gap-2">
-                              <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[11px] font-semibold text-blue-700">
-                                Role change
-                              </span>
-                              <span className="text-gray-700">
-                                <span className="text-red-600 line-through">{view.oldPos}</span>{' '}
-                                <span className="text-gray-400">→</span>{' '}
-                                <span className="font-medium text-emerald-700">{view.newPos}</span>
-                                <span className="text-gray-400"> · {view.unit}</span>
-                              </span>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-3 text-xs">
-                              <label className="flex items-center gap-1 text-emerald-700">
-                                <input
-                                  type="checkbox"
-                                  checked={view.newEntry.row.include}
-                                  onChange={() => toggleInclude('assignments', view.newEntry.index)}
-                                />
-                                create new
-                              </label>
-                              {deletable(view.oldEntry.row) ? (
-                                <label className="flex items-center gap-1 text-red-700">
-                                  <input
-                                    type="checkbox"
-                                    checked={view.oldEntry.row.markDelete}
-                                    onChange={() => toggleDelete('assignments', view.oldEntry.index)}
-                                  />
-                                  remove old
-                                </label>
-                              ) : (
-                                <span className="text-[11px] text-gray-400">old out of scope</span>
-                              )}
-                            </div>
-                          </li>
-                        )
-                      }
-                      const { row, index } = view.entry
-                      const d = assignmentDisplay(row)
-                      return (
-                        <li key={i} className="flex items-start justify-between gap-3 text-sm">
-                          <div className="flex items-start gap-2">
-                            <Badge category={row.category} />
-                            <span className={row.category === 'unchanged' ? 'text-gray-400' : 'text-gray-700'}>
-                              {d.position} <span className="text-gray-400">·</span> {d.unit}
-                              {row.category === 'changed' && <ChangeList table={assignTable} changes={row.changes} />}
-                            </span>
-                          </div>
-                          {row.category === 'missing' ? (
-                            missingControl('assignments', index, row)
-                          ) : row.category !== 'unchanged' ? (
-                            <input type="checkbox" className="mt-1" checked={row.include} onChange={() => toggleInclude('assignments', index)} />
-                          ) : null}
-                        </li>
-                      )
-                    })}
-                  </ul>
-                )}
-              </div>
-            )
-          })}
-          {shownPeople.length === 0 && (
-            <p className="text-sm text-gray-400">No people match the current filters.</p>
+      {(diffs.contacts || diffs.assignments) && (
+        <section className="space-y-2">
+          <h3 className="text-sm font-semibold text-gray-700">
+            People <span className="text-xs font-normal text-gray-500">({view.people.length} of {view.peopleTotal})</span>
+          </h3>
+          {view.people.length ? (
+            <People
+              people={view.people}
+              plan={plan}
+              choose={choose}
+              conflicts={conflicts}
+              conflictLabel={settings.mergeByEmail ? 'merged' : 'shared email'}
+            />
+          ) : (
+            <p className="text-sm text-gray-500">{filtered ? 'No people match the filters.' : 'No differences for people.'}</p>
           )}
-        </div>
-      </section>
+        </section>
+      )}
 
-      {diffs.units && catalogSection('units', 'Units')}
-      {diffs.positions && catalogSection('positions', 'Positions')}
+      {['units', 'positions'].map(
+        (k) =>
+          view.catalog[k].length > 0 && (
+            <section key={k} className="space-y-2">
+              <h3 className="text-sm font-semibold text-gray-700">
+                {plan.tables[k].name} <span className="text-xs font-normal text-gray-500">({view.catalog[k].length})</span>
+              </h3>
+              <ul className="max-h-96 divide-y divide-gray-100 overflow-auto rounded-md border border-gray-200 px-3 py-1">
+                {view.catalog[k].map((row) => (
+                  <Row key={row.key + row.category} tableKey={k} table={plan.tables[k]} row={row} choose={choose} />
+                ))}
+              </ul>
+            </section>
+          ),
+      )}
     </div>
   )
 }
